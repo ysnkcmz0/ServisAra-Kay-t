@@ -1,0 +1,238 @@
+from fastapi import FastAPI, APIRouter, HTTPException
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional
+import uuid
+from datetime import datetime, timezone, date
+from bson import ObjectId
+
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Create the main app without a prefix
+app = FastAPI()
+
+# Create a router with the /api prefix
+api_router = APIRouter(prefix="/api")
+
+
+# Helper functions for MongoDB serialization
+def prepare_for_mongo(data):
+    if isinstance(data.get('kaza_tarihi'), date):
+        data['kaza_tarihi'] = data['kaza_tarihi'].isoformat()
+    return data
+
+def parse_from_mongo(item):
+    if isinstance(item.get('kaza_tarihi'), str):
+        try:
+            item['kaza_tarihi'] = datetime.fromisoformat(item['kaza_tarihi']).date()
+        except:
+            pass
+    return item
+
+# Define Models
+class VehicleRecord(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    sigorta_sirketi: str  # Insurance Company
+    police_numarasi: str  # Policy Number
+    arac_plakasi: str    # Vehicle License Plate
+    arac_marka_modeli: str  # Vehicle Brand/Model
+    magdur_ad_soyadi: str   # Claimant Full Name
+    cep_telefon: str     # Mobile Phone Number
+    magdur_tc_vergi: str # Claimant ID/Tax Number
+    kaza_tarihi: date    # Accident Date
+    kaza_yeri: str       # Accident Location
+    hasar_dosya_no: str  # Claim File Number
+    eksper_bilgisi: str  # Expert Information
+    aciklama: Optional[str] = ""  # Description
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class VehicleRecordCreate(BaseModel):
+    sigorta_sirketi: str
+    police_numarasi: str
+    arac_plakasi: str
+    arac_marka_modeli: str
+    magdur_ad_soyadi: str
+    cep_telefon: str
+    magdur_tc_vergi: str
+    kaza_tarihi: date
+    kaza_yeri: str
+    hasar_dosya_no: str
+    eksper_bilgisi: str
+    aciklama: Optional[str] = ""
+
+class VehicleRecordUpdate(BaseModel):
+    sigorta_sirketi: Optional[str] = None
+    police_numarasi: Optional[str] = None
+    arac_plakasi: Optional[str] = None
+    arac_marka_modeli: Optional[str] = None
+    magdur_ad_soyadi: Optional[str] = None
+    cep_telefon: Optional[str] = None
+    magdur_tc_vergi: Optional[str] = None
+    kaza_tarihi: Optional[date] = None
+    kaza_yeri: Optional[str] = None
+    hasar_dosya_no: Optional[str] = None
+    eksper_bilgisi: Optional[str] = None
+    aciklama: Optional[str] = None
+
+# API Routes
+@api_router.get("/")
+async def root():
+    return {"message": "Vehicle Database API"}
+
+@api_router.post("/vehicles", response_model=VehicleRecord)
+async def create_vehicle_record(input: VehicleRecordCreate):
+    record_dict = input.dict()
+    record_obj = VehicleRecord(**record_dict)
+    
+    # Prepare for MongoDB storage
+    record_for_mongo = prepare_for_mongo(record_obj.dict())
+    
+    try:
+        result = await db.vehicle_records.insert_one(record_for_mongo)
+        return record_obj
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@api_router.get("/vehicles", response_model=List[VehicleRecord])
+async def get_vehicle_records(
+    search: Optional[str] = None,
+    sigorta_sirketi: Optional[str] = None,
+    kaza_tarihi_start: Optional[str] = None,
+    kaza_tarihi_end: Optional[str] = None
+):
+    try:
+        # Build query
+        query = {}
+        
+        # Search across all text fields
+        if search:
+            search_regex = {"$regex": search, "$options": "i"}
+            query["$or"] = [
+                {"sigorta_sirketi": search_regex},
+                {"police_numarasi": search_regex},
+                {"arac_plakasi": search_regex},
+                {"arac_marka_modeli": search_regex},
+                {"magdur_ad_soyadi": search_regex},
+                {"cep_telefon": search_regex},
+                {"magdur_tc_vergi": search_regex},
+                {"kaza_yeri": search_regex},
+                {"hasar_dosya_no": search_regex},
+                {"eksper_bilgisi": search_regex},
+                {"aciklama": search_regex}
+            ]
+        
+        # Filter by insurance company
+        if sigorta_sirketi:
+            query["sigorta_sirketi"] = {"$regex": sigorta_sirketi, "$options": "i"}
+        
+        # Filter by date range
+        if kaza_tarihi_start or kaza_tarihi_end:
+            date_query = {}
+            if kaza_tarihi_start:
+                date_query["$gte"] = kaza_tarihi_start
+            if kaza_tarihi_end:
+                date_query["$lte"] = kaza_tarihi_end
+            query["kaza_tarihi"] = date_query
+        
+        records = await db.vehicle_records.find(query).sort("created_at", -1).to_list(length=None)
+        
+        # Parse records from MongoDB
+        parsed_records = [parse_from_mongo(record) for record in records]
+        return [VehicleRecord(**record) for record in parsed_records]
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@api_router.get("/vehicles/{record_id}", response_model=VehicleRecord)
+async def get_vehicle_record(record_id: str):
+    try:
+        record = await db.vehicle_records.find_one({"id": record_id})
+        if not record:
+            raise HTTPException(status_code=404, detail="Record not found")
+        
+        parsed_record = parse_from_mongo(record)
+        return VehicleRecord(**parsed_record)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@api_router.put("/vehicles/{record_id}", response_model=VehicleRecord)
+async def update_vehicle_record(record_id: str, update_data: VehicleRecordUpdate):
+    try:
+        # Get existing record
+        existing_record = await db.vehicle_records.find_one({"id": record_id})
+        if not existing_record:
+            raise HTTPException(status_code=404, detail="Record not found")
+        
+        # Update only provided fields
+        update_dict = {k: v for k, v in update_data.dict().items() if v is not None}
+        update_dict["updated_at"] = datetime.now(timezone.utc)
+        
+        # Prepare for MongoDB storage
+        update_for_mongo = prepare_for_mongo(update_dict)
+        
+        result = await db.vehicle_records.update_one(
+            {"id": record_id},
+            {"$set": update_for_mongo}
+        )
+        
+        if result.modified_count == 0:
+            raise HTTPException(status_code=404, detail="Record not found")
+        
+        # Return updated record
+        updated_record = await db.vehicle_records.find_one({"id": record_id})
+        parsed_record = parse_from_mongo(updated_record)
+        return VehicleRecord(**parsed_record)
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@api_router.delete("/vehicles/{record_id}")
+async def delete_vehicle_record(record_id: str):
+    try:
+        result = await db.vehicle_records.delete_one({"id": record_id})
+        if result.deleted_count == 0:
+            raise HTTPException(status_code=404, detail="Record not found")
+        return {"message": "Record deleted successfully"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+# Include the router in the main app
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
